@@ -5,7 +5,7 @@ LOGIN = os.environ.get("DANBOORU_LOGIN")
 API_KEY = os.environ.get("DANBOORU_API_KEY")
 AUTH = (LOGIN, API_KEY) if LOGIN and API_KEY else None
 SEEN_FILE = "seen.json"
-HEADERS = {"User-Agent": "github-actions:booru-to-discord:v1.0 (by YOUR_NAME)"}
+HEADERS = {"User-Agent": "github-actions:booru-to-discord:v1.0 (by Skumar886099)"}
 IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "webp"}
 # posts with any of these tags are skipped (underage-character content)
 BLOCKED = {"loli", "shota", "lolicon", "shotacon", "child", "toddler",
