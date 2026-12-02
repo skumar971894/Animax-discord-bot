@@ -1,36 +1,58 @@
 import os, json, time, requests
 
 ROUTES = json.loads(os.environ["ROUTES"])
+LOGIN = os.environ.get("DANBOORU_LOGIN")
+API_KEY = os.environ.get("DANBOORU_API_KEY")
+AUTH = (LOGIN, API_KEY) if LOGIN and API_KEY else None
 SEEN_FILE = "seen.json"
-UA = "github-actions:reddit-to-discord:v1.0 (by u/Skumar886099)"
-HEADERS = {"User-Agent": UA}
-IMAGE_EXT = (".jpg", ".jpeg", ".png", ".gif", ".webp")
+HEADERS = {"User-Agent": "github-actions:booru-to-discord:v1.0 (by YOUR_NAME)"}
+IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "webp"}
+# posts with any of these tags are skipped (underage-character content)
+BLOCKED = {"loli", "shota", "lolicon", "shotacon", "child", "toddler",
+           "infant", "baby", "underage", "aged_down"}
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "280"))
 INTERVAL = 30
 
 def load_seen():
     try:
         with open(SEEN_FILE) as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
     except Exception:
         return {}
 
 def save_seen(seen):
     with open(SEEN_FILE, "w") as f:
-        json.dump({k: v[-300:] for k, v in seen.items()}, f)
+        json.dump(seen, f)
 
-def is_image(d):
-    if d.get("is_video") or d.get("is_gallery"):
+def fetch_posts(tags):
+    r = requests.get("https://danbooru.donmai.us/posts.json",
+                     params={"tags": tags, "limit": 50},
+                     headers=HEADERS, auth=AUTH, timeout=20)
+    if r.status_code != 200:
+        print(f"[{tags}] Danbooru returned {r.status_code}")
+        return None
+    data = r.json()
+    return data if isinstance(data, list) else None
+
+def ok(p):
+    if p.get("file_ext") not in IMAGE_EXT or not p.get("file_url"):
         return False
-    return d.get("post_hint") == "image" or d.get("url", "").lower().endswith(IMAGE_EXT)
+    return not (set(p.get("tag_string", "").split()) & BLOCKED)
 
-def send(webhook, d, sub):
+def send(webhook, p):
+    chars = p.get("tag_string_character", "").split()
+    artists = p.get("tag_string_artist", "").split()
+    title = (chars[0].replace("_", " ") if chars else "New post")[:256]
+    artist = artists[0].replace("_", " ") if artists else "unknown"
+    url = p["file_url"]
+    if p.get("file_size", 0) > 8_000_000 and p.get("large_file_url"):
+        url = p["large_file_url"]
     payload = {"embeds": [{
-        "title": d["title"][:256],
-        "url": "https://reddit.com" + d["permalink"],
-        "image": {"url": d["url"]},
-        "footer": {"text": f"r/{sub} • u/{d['author']}"},
+        "title": title,
+        "url": f"https://danbooru.donmai.us/posts/{p['id']}",
+        "image": {"url": url},
+        "footer": {"text": f"Artist: {artist}"},
     }]}
     r = requests.post(webhook, json=payload, timeout=15)
     if r.status_code == 429:
@@ -38,37 +60,29 @@ def send(webhook, d, sub):
         r = requests.post(webhook, json=payload, timeout=15)
     r.raise_for_status()
 
-def fetch_posts(sub):
-    url = f"https://www.reddit.com/r/{sub}/new.json?limit=25&raw_json=1"
-    r = requests.get(url, headers=HEADERS, timeout=15)
-    if r.status_code != 200:
-        print(f"r/{sub}: Reddit returned {r.status_code}")
-        return None
-    return [c["data"] for c in r.json()["data"]["children"]]
-
 def check_route(route, seen):
-    sub = route["subreddit"]
-    posts = fetch_posts(sub)
-    if posts is None:
+    tags = route["tags"]
+    posts = fetch_posts(tags)
+    if not posts:
         return
-    if sub not in seen:
-        seen[sub] = [p["id"] for p in posts]
-        print(f"r/{sub}: first run, saved existing posts")
+    if tags not in seen:  # first run: remember newest post, send nothing
+        seen[tags] = max(p["id"] for p in posts)
+        print(f"[{tags}] first run, saved starting point")
         return
-    for p in reversed(posts):
-        if p["id"] in seen[sub]:
-            continue
-        if is_image(p):  # NSFW included
+    new = sorted((p for p in posts if p["id"] > seen[tags]), key=lambda p: p["id"])
+    for p in new:
+        if ok(p):
             for hook in route["webhooks"]:
                 try:
-                    send(hook, p, sub)
+                    send(hook, p)
+                    print(f"[{tags}] posted {p['id']}")
                 except Exception as e:
-                    print(f"r/{sub}: webhook failed: {e}")
+                    print(f"[{tags}] webhook failed: {e}")
                 time.sleep(1)
-        seen[sub].append(p["id"])
+        seen[tags] = p["id"]
 
 def main():
-    print("Using public JSON (no Reddit credentials)")
+    print("Using Danbooru", "with login" if AUTH else "anonymously")
     seen = load_seen()
     end = time.time() + RUN_SECONDS
     while True:
@@ -76,7 +90,7 @@ def main():
             try:
                 check_route(route, seen)
             except Exception as e:
-                print(f"r/{route.get('subreddit')}: error: {e}")
+                print(f"error: {e}")
             time.sleep(1)
         save_seen(seen)
         if time.time() + INTERVAL >= end:
