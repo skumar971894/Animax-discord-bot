@@ -9,6 +9,8 @@ HEADERS = {"User-Agent": "github-actions:booru-to-discord:v1.0 (by skumar971894)
 IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "webp"}
 BLOCKED = {"loli", "shota", "lolicon", "shotacon", "child", "toddler",
            "infant", "baby", "underage", "aged_down"}
+MAX_UPLOAD = 8_000_000   # bytes; bigger files use the smaller preview version
+WEBHOOK_NAME = ""        # optional: text here overrides the webhook's name
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "280"))
 INTERVAL = 30
 
@@ -51,24 +53,30 @@ def ok(p):
         return False
     return not (set(p.get("tag_string", "").split()) & BLOCKED)
 
+def download(url):
+    r = requests.get(url, headers=HEADERS, timeout=60)
+    r.raise_for_status()
+    return r.content
+
 def send(webhook, p):
-    chars = p.get("tag_string_character", "").split()
-    artists = p.get("tag_string_artist", "").split()
-    title = (chars[0].replace("_", " ") if chars else "New post")[:256]
-    artist = artists[0].replace("_", " ") if artists else "unknown"
     url = p["file_url"]
-    if p.get("file_size", 0) > 8_000_000 and p.get("large_file_url"):
-        url = p["large_file_url"]
-    payload = {"embeds": [{
-        "title": title,
-        "url": f"https://danbooru.donmai.us/posts/{p['id']}",
-        "image": {"url": url},
-        "footer": {"text": f"Artist: {artist}"},
-    }]}
-    r = requests.post(webhook, json=payload, timeout=15)
-    if r.status_code == 429:
-        time.sleep(r.json().get("retry_after", 2))
-        r = requests.post(webhook, json=payload, timeout=15)
+    small = p.get("large_file_url")
+    if p.get("file_size", 0) > MAX_UPLOAD and small:
+        url = small
+    data = download(url)
+    if len(data) > MAX_UPLOAD and small and url != small:
+        url = small
+        data = download(url)
+    ext = url.rsplit(".", 1)[-1].split("?")[0]
+    filename = f"{p['id']}.{ext}"
+    form = {"username": WEBHOOK_NAME} if WEBHOOK_NAME else {}
+    for _ in range(3):
+        r = requests.post(webhook, data=form,
+                          files={"file": (filename, data)}, timeout=60)
+        if r.status_code == 429:
+            time.sleep(r.json().get("retry_after", 2))
+            continue
+        break
     r.raise_for_status()
 
 def check_route(route, seen):
