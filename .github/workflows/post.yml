@@ -13,9 +13,11 @@ concurrency:
 jobs:
   post:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -25,10 +27,3 @@ jobs:
           ROUTES: ${{ secrets.ROUTES }}
           DANBOORU_LOGIN: ${{ secrets.DANBOORU_LOGIN }}
           DANBOORU_API_KEY: ${{ secrets.DANBOORU_API_KEY }}
-      - name: Save seen posts
-        if: always()
-        run: |
-          git config user.name "bot"
-          git config user.email "bot@users.noreply.github.com"
-          if [ -f seen.json ]; then git add seen.json; fi
-          git diff --cached --quiet || (git commit -m "update seen" && git pull --rebase && git push)
