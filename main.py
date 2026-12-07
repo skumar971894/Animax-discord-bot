@@ -9,6 +9,7 @@ MIN_GAP, MAX_GAP = 300, 600    # seconds between posts in one channel
 STAGGER_START = True           # spread first posts over MAX_GAP seconds
 MAX_UPLOAD = 8_000_000         # bigger files use the smaller version
 WEBHOOK_NAME = ""              # optional webhook name override
+WINDOW_SIZE = 500_000          # id range searched for very large tags
 BLOCKED = {"loli", "shota", "lolicon", "shotacon", "child", "toddler",
            "infant", "baby", "underage", "aged_down"}
 LOW_QUALITY = {"lowres", "jpeg_artifacts", "sketch", "unfinished",
@@ -38,8 +39,9 @@ AUTH = (LOGIN, API_KEY) if LOGIN and API_KEY else None
 
 SESSION = requests.Session()
 SESSION.headers["User-Agent"] = (
-    "github-actions:booru-to-discord:v2.0 (by skumar971894)")
-_api = {"last": 0.0, "block": 0.0}
+    "github-actions:booru-to-discord:v2.1 (by skumar971894)")
+_api = {"last": 0.0, "block": 0.0, "only": True, "max": 0}
+HEAVY = set()                  # tags too big for the random search
 
 
 def log(*a):
@@ -71,15 +73,17 @@ def load_state():
         d = {}
     if not isinstance(d, dict):
         d = {}
-    h = d.get("h") or d.get("_hooks") or {}      # old format carries over
+    h = d.get("h") or d.get("_hooks") or {}
     h = {k: v for k, v in h.items() if isinstance(v, dict)}
     for v in h.values():
         v.setdefault("next", 0)
         v.setdefault("posted", [])
-    return {"h": h}
+    heavy = d.get("heavy") if isinstance(d.get("heavy"), list) else []
+    return {"h": h, "heavy": heavy}
 
 
 def save_state(state):
+    state["heavy"] = sorted(HEAVY)
     with open(SEEN_FILE, "w") as f:
         json.dump(state, f, separators=(",", ":"))
 
@@ -123,14 +127,23 @@ def hook_state(state, url, delay):
 
 # ---------------- routes ----------------
 def load_routes():
+    text = os.environ.get("ROUTES", "")
+    for bad, fixed in (("\u00a0", " "), ("\u200b", ""), ("\ufeff", ""),
+                       ("\u2018", "'"), ("\u2019", "'"),
+                       ("\u201c", '"'), ("\u201d", '"')):
+        text = text.replace(bad, fixed)
     try:
-        raw = json.loads(os.environ["ROUTES"])
-    except Exception as e:
-        log("ROUTES secret is not valid JSON:", e)
+        raw = json.loads(text)
+    except json.JSONDecodeError as e:
+        lines = text.splitlines()
+        bad_line = lines[e.lineno - 1] if 0 < e.lineno <= len(lines) else ""
+        log(f"ROUTES is not valid JSON: {e.msg} at line {e.lineno}, "
+            f"column {e.colno}")
+        log("That line starts with:", ascii(bad_line[:12]))
         sys.exit(1)
     routes = []
     for i, r in enumerate(raw):
-        tags = str(r.get("tags", "")).strip()
+        tags = str(r.get("tags", "")).strip().lower()
         hooks = [h.strip() for h in r.get("webhooks", [])
                  if isinstance(h, str) and h.strip().startswith("https://")]
         hooks = list(dict.fromkeys(hooks))
@@ -143,22 +156,22 @@ def load_routes():
 
 
 # ---------------- Danbooru ----------------
-def api_get(tags, min_score, use_only=True):
+def _fetch(query, limit, use_only):
+    """One request. Returns (code, data). code 0 = network error,
+    -1 = bad reply, -2 = paused for rate limit."""
     if time.time() < _api["block"]:
-        return None
+        return -2, None
     wait = _api["last"] + API_SPACING - time.time()
     if wait > 0:
         time.sleep(wait)
-    params = {"tags": f"{tags} score:>={min_score} order:random",
-              "limit": FETCH_LIMIT}
+    params = {"tags": query, "limit": limit}
     if use_only:
         params["only"] = FIELDS
     try:
-        r = SESSION.get(API_URL, params=params, auth=AUTH, timeout=30)
+        r = SESSION.get(API_URL, params=params, auth=AUTH, timeout=40)
     except Exception as e:
         _api["last"] = time.time()
-        log(f"[{tags}] Danbooru request error: {type(e).__name__}")
-        return None
+        return 0, type(e).__name__
     _api["last"] = time.time()
     if r.status_code == 429:
         try:
@@ -167,23 +180,75 @@ def api_get(tags, min_score, use_only=True):
             wait = 30.0
         _api["block"] = time.time() + wait
         log(f"Danbooru rate limit, pausing {int(wait)}s")
-        return None
+        return 429, None
     if r.status_code != 200:
-        log(f"[{tags}] Danbooru HTTP {r.status_code}: {r.text[:150]}")
-        if use_only and r.status_code in (400, 422):
-            return api_get(tags, min_score, False)
-        return None
+        return r.status_code, r.text[:150]
     try:
         data = r.json()
     except Exception:
-        log(f"[{tags}] Danbooru reply was not JSON")
-        return None
+        return -1, "reply was not JSON"
     if not isinstance(data, list):
-        log(f"[{tags}] unexpected reply: {str(data)[:150]}")
-        return None
-    if use_only and data and "file_url" not in data[0]:
-        return api_get(tags, min_score, False)
-    return data
+        return -1, str(data)[:150]
+    return 200, data
+
+
+def _search(query, limit):
+    code, data = _fetch(query, limit, _api["only"])
+    if _api["only"] and (code == 400 or
+                         (code == 200 and data and "file_url" not in data[0])):
+        _api["only"] = False
+        code, data = _fetch(query, limit, False)
+    return code, data
+
+
+def get_max_id():
+    if _api["max"]:
+        return _api["max"]
+    code, data = _search("", 1)
+    if code == 200 and data and data[0].get("id"):
+        _api["max"] = int(data[0]["id"])
+    else:
+        _api["max"] = 12_800_000
+    return _api["max"]
+
+
+def window_search(tags, min_score):
+    """For huge tags: search a random slice of post ids (much lighter)."""
+    top = get_max_id()
+    for size in (WINDOW_SIZE, WINDOW_SIZE * 5, top):
+        start = random.randint(1, max(1, top - size))
+        code, data = _search(
+            f"{tags} score:>={min_score} id:{start}..{start + size}", 100)
+        if code != 200:
+            return code, data
+        if data:
+            random.shuffle(data)
+            return 200, data
+    return 200, []
+
+
+def api_get(tags, min_score):
+    """List of posts ([] if none), or None on an error."""
+    if tags not in HEAVY:
+        code, data = _search(f"{tags} score:>={min_score} order:random",
+                             FETCH_LIMIT)
+        if code == 200:
+            return data
+        if code in (429, -2):
+            return None
+        if code in (0, 422, 500, 502, 503, 504):
+            HEAVY.add(tags)
+            log(f"[{tags}] random search failed (HTTP {code}: {data}); "
+                f"switching to id-window search")
+        else:
+            log(f"[{tags}] Danbooru HTTP {code}: {data}")
+            return None
+    code, data = window_search(tags, min_score)
+    if code == 200:
+        return data
+    if code not in (429, -2):
+        log(f"[{tags}] Danbooru HTTP {code}: {data}")
+    return None
 
 
 def good(p):
@@ -342,6 +407,7 @@ def main():
         f"| {len(routes)} categories")
     sync_state()
     state = load_state()
+    HEAVY.update(t for t in state.get("heavy", []) if isinstance(t, str))
 
     n = len(routes)
     keep = set()
@@ -376,8 +442,7 @@ def main():
                 dirty = False
             time.sleep(TICK)
     finally:
-        if dirty:
-            checkpoint(state)
+        checkpoint(state)
         log(f"Run finished: {stats['posted']} posted, "
             f"{stats['errors']} errors")
 
