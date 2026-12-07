@@ -123,10 +123,18 @@ def hook_state(state, url, delay):
 
 # ---------------- routes ----------------
 def load_routes():
+     text = os.environ.get("ROUTES", "")
+    for bad, fixed in (("\u00a0", " "), ("\u200b", ""), ("\ufeff", ""),
+                       ("\u2018", "'"), ("\u2019", "'"),
+                       ("\u201c", '"'), ("\u201d", '"')):
+        text = text.replace(bad, fixed)
     try:
-        raw = json.loads(os.environ["ROUTES"])
-    except Exception as e:
-        log("ROUTES secret is not valid JSON:", e)
+        raw = json.loads(text)
+    except json.JSONDecodeError as e:
+        lines = text.splitlines()
+        bad_line = lines[e.lineno - 1] if 0 < e.lineno <= len(lines) else ""
+        log(f"ROUTES is not valid JSON: {e.msg} at line {e.lineno}, column {e.colno}")
+        log("That line starts with:", ascii(bad_line[:12]))
         sys.exit(1)
     routes = []
     for i, r in enumerate(raw):
