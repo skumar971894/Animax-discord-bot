@@ -1,0 +1,21 @@
+name: cleanup-all
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100&status=completed" \
+            --jq '.workflow_runs[].id' \
+            | xargs -r -n1 -P4 -I{} gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/{}"
